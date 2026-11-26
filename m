@@ -78,7 +78,7 @@ show() {
   state | jq -r '
     (if .playing then "▶" else "⏸" end) as $ic |
     (if .title == "" then "(空闲)" else .title end) as $t |
-    "\($ic) \($t)\(if .artist != "" then " — \(.artist)" else "" end)",
+    "\($ic) \($t)\(if .artist != "" then " — \(.artist)" else "" end)\(if .art then " 🖼" else "" end)",
     "  [\((.index+1))/\(.queue_n)] \(.pos/1000|floor)s/\(.dur/1000|floor)s  vol:\(.vol)  \(if .shuffle then "随机" else "顺序" end)/循环:\(.repeat)\(if .notif then "" else "  ⚠通知权限未授" end)"
   '
 }

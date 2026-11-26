@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
@@ -220,7 +221,7 @@ public class PlayerService extends Service {
         }
         autoStart = autoplay;
         curFile = f;
-        title = new File(f).getName();
+        title = stripExt(new File(f).getName());
         artist = ""; album = ""; art = null;
         played.add(Integer.valueOf(i));
         if (history.isEmpty() || history.get(history.size() - 1).intValue() != i) history.add(Integer.valueOf(i));
@@ -398,6 +399,7 @@ public class PlayerService extends Service {
             } finally {
                 try { r.release(); } catch (Exception ignored) {}
             }
+            if (pic == null || pic.length == 0) pic = folderCover(file);   // 回退: 目录内 cover.jpg 等
             final String ft = t, fa = a, fal = al;
             final Bitmap bm = decodeArt(pic);
             main.post(new Runnable() { @Override public void run() {
@@ -410,6 +412,47 @@ public class PlayerService extends Service {
                 notifyUpdate();
             }});
         }}).start();
+    }
+
+    /** 目录封面回退: cover/front/folder/album . jpg/jpeg/png/webp, 按此优先级。 */
+    static final String[] COVER_BASES = {"cover", "front", "folder", "album"};
+    static final String[] COVER_EXTS = {"jpg", "jpeg", "png", "webp"};
+
+    static byte[] folderCover(String track) {
+        try {
+            File dir = new File(track).getParentFile();
+            if (dir == null) return null;
+            File[] fs = dir.listFiles();
+            if (fs == null) return null;
+            File best = null;
+            int bestRank = Integer.MAX_VALUE;
+            for (File f : fs) {
+                if (!f.isFile()) continue;
+                String n = f.getName().toLowerCase(Locale.ROOT);
+                int dot = n.lastIndexOf('.');
+                if (dot <= 0) continue;
+                String base = n.substring(0, dot);
+                String ext = n.substring(dot + 1);
+                boolean extOk = false;
+                for (String e : COVER_EXTS) if (e.equals(ext)) { extOk = true; break; }
+                if (!extOk) continue;
+                int rank = -1;
+                for (int i = 0; i < COVER_BASES.length; i++)
+                    if (COVER_BASES[i].equals(base)) { rank = i; break; }
+                if (rank < 0 || rank >= bestRank) continue;
+                bestRank = rank;
+                best = f;
+            }
+            if (best == null) return null;
+            return readFile(best);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static String stripExt(String n) {
+        int d = n.lastIndexOf('.');
+        return (d > 0) ? n.substring(0, d) : n;
     }
 
     static Bitmap decodeArt(byte[] data) {
@@ -777,6 +820,7 @@ public class PlayerService extends Service {
                 + ",\"title\":" + jsonStr(title)
                 + ",\"artist\":" + jsonStr(artist)
                 + ",\"album\":" + jsonStr(album)
+                + ",\"art\":" + (art != null)
                 + ",\"file\":" + jsonStr(curFile)
                 + ",\"notif\":" + nm.areNotificationsEnabled()
                 + "}";
