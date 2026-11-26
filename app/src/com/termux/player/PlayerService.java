@@ -24,6 +24,9 @@ import android.os.Looper;
 import android.os.PowerManager;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -32,25 +35,34 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /**
  * Termux Player — 共享 com.termux UID 的本地音乐播放前台服务。
  *
- * 功能:
- *  - MediaPlayer 播放(直接读 Termux $HOME 下的文件, 同 UID 无权限障碍)
- *  - MediaSession + MediaStyle 通知(锁屏/通知栏/控制中心卡片, 封面, 进度, 按键)
- *  - 音频焦点(来电/其他应用闪避)
- *  - 127.0.0.1:8430 JSON 控制接口, 供 Termux 里的 `m` CLI 使用
+ * v0.2:
+ *  - 播放列表持久化: ~/.config/termux-player/playlist.json
+ *    {files:[...], index, pos(ms), shuffle, repeat(off|all|one)}
+ *    服务启动自动恢复到上次位置(暂停态); 切歌/暂停/seek/停止时落盘, 播放中每30s落盘一次
+ *  - 随机模式(不重复轮抽 + 历史回退) / 循环模式(单曲/全部)
+ *  - reload 命令: 重新读取被 vim 编辑过的 playlist.json
+ *  - transient 临时播放不落盘(m play)
+ *
+ *  127.0.0.1:8430 JSON 控制接口(GET /state, POST /cmd), 供 Termux 的 `m` CLI 使用
  */
 public class PlayerService extends Service {
 
     static final int PORT = 8430;
     static final String CHANNEL_ID = "termux_player";
+    static final String PLIST = "/data/data/com.termux/files/home/.config/termux-player/playlist.json";
     static final String ACTION_START = "com.termux.player.START";
     static final String ACTION_TOGGLE = "com.termux.player.TOGGLE";
     static final String ACTION_PAUSE = "com.termux.player.PAUSE";
@@ -74,6 +86,18 @@ public class PlayerService extends Service {
     boolean ducked = false;
     AudioFocusRequest focusReq;
 
+    // v0.2: playlist / modes
+    boolean shuffle = false;            // 随机模式
+    String repeat = "off";              // off | all | one
+    boolean persistent = true;          // 当前队列是否落盘(transient 临时播放为 false)
+    boolean autoStart = true;           // onPrepared 时是否自动开播(恢复场景为 false)
+    long pendingSeek = -1;              // 恢复位置
+    final HashSet<Integer> played = new HashSet<Integer>();   // 随机模式已播集合
+    final ArrayList<Integer> history = new ArrayList<Integer>(); // 随机模式回退历史
+    final Random rand = new Random();
+    int skipStreak = 0;   // 连续失败曲目计数(保险丝, 防大面积跳歌)
+    final ExecutorService saveExec = Executors.newSingleThreadExecutor();
+
     final Handler main = new Handler(Looper.getMainLooper());
 
     // ------------------------------------------------------------------ life
@@ -93,7 +117,7 @@ public class PlayerService extends Service {
             @Override public void onPlay() { play(); }
             @Override public void onPause() { pause(); }
             @Override public void onSeekTo(long pos) { seekTo((int) pos); }
-            @Override public void onSkipToNext() { next(); }
+            @Override public void onSkipToNext() { next(false); }
             @Override public void onSkipToPrevious() { prev(); }
             @Override public void onStop() { stopPlayback(); }
         });
@@ -101,6 +125,7 @@ public class PlayerService extends Service {
 
         initMediaPlayer();
         startServer();
+        loadPlaylist(null, -1);   // 启动即恢复上次播放位置(暂停态)
     }
 
     @Override
@@ -115,7 +140,7 @@ public class PlayerService extends Service {
         } else if (ACTION_PAUSE.equals(a)) {
             pause();
         } else if (ACTION_NEXT.equals(a)) {
-            next();
+            next(false);
         } else if (ACTION_PREV.equals(a)) {
             prev();
         } else if (ACTION_STOP.equals(a)) {
@@ -126,11 +151,14 @@ public class PlayerService extends Service {
 
     @Override
     public void onDestroy() {
+        savePlaylist();
         running = false;
+        stopSaveLoop();
         try { if (server != null) server.close(); } catch (IOException ignored) {}
         abandonFocus();
         if (session != null) { session.setActive(false); session.release(); }
         if (mp != null) { try { mp.release(); } catch (Exception ignored) {} mp = null; }
+        saveExec.shutdown();
         super.onDestroy();
     }
 
@@ -148,19 +176,30 @@ public class PlayerService extends Service {
                 .build());
         mp.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
             @Override public void onPrepared(MediaPlayer p) {
-                requestFocus();
-                p.start();
-                applyVolume();
+                skipStreak = 0;
+                if (pendingSeek > 0) {
+                    int dur = p.getDuration();
+                    int target = (int) Math.min(pendingSeek, dur > 0 ? dur : pendingSeek);
+                    try { p.seekTo(target); } catch (Exception ignored) {}
+                    pendingSeek = -1;
+                }
+                if (autoStart) {
+                    requestFocus();
+                    p.start();
+                    applyVolume();
+                    startSaveLoop();
+                }
                 updateSessionState();
                 notifyUpdate();
             }
         });
         mp.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
-            @Override public void onCompletion(MediaPlayer p) { onTrackComplete(); }
+            @Override public void onCompletion(MediaPlayer p) { next(true); }
         });
         mp.setOnErrorListener(new MediaPlayer.OnErrorListener() {
             @Override public boolean onError(MediaPlayer p, int what, int extra) {
-                next();
+                skipStreak++;
+                if (skipStreak > 10) onQueueEnd(); else next(false);
                 return true;
             }
         });
@@ -170,16 +209,22 @@ public class PlayerService extends Service {
 
     boolean isPlaying() { return prepared() && mp.isPlaying(); }
 
-    void playAt(int i) {
+    void playAt(int i) { playAt(i, true); }
+
+    void playAt(int i, boolean autoplay) {
         String f;
         synchronized (queue) {
             if (i < 0 || i >= queue.size()) { onQueueEnd(); return; }
             index = i;
             f = queue.get(i);
         }
+        autoStart = autoplay;
         curFile = f;
-        title = new java.io.File(f).getName();
+        title = new File(f).getName();
         artist = ""; album = ""; art = null;
+        played.add(Integer.valueOf(i));
+        if (history.isEmpty() || history.get(history.size() - 1).intValue() != i) history.add(Integer.valueOf(i));
+        if (history.size() > 300) history.remove(0);
         updateMetadata();
         notifyUpdate();
         loadMetaAsync(f, i);
@@ -188,17 +233,23 @@ public class PlayerService extends Service {
             mp.setDataSource(f);
             mp.prepareAsync();
         } catch (Exception e) {
-            next();
+            skipStreak++;
+            if (skipStreak > 10) onQueueEnd(); else next(false);
         }
+        savePlaylist();
     }
 
     void play() {
         if (!prepared()) {
-            synchronized (queue) { if (!queue.isEmpty()) playAt(Math.max(index, 0)); }
+            synchronized (queue) {
+                if (queue.isEmpty()) return;
+                playAt(Math.max(index, 0));
+            }
             return;
         }
         requestFocus();
-        mp.start();
+        try { mp.start(); } catch (Exception e) { updateSessionState(); notifyUpdate(); return; }
+        startSaveLoop();
         updateSessionState();
         notifyUpdate();
     }
@@ -207,15 +258,55 @@ public class PlayerService extends Service {
         if (!prepared()) return;
         if (mp.isPlaying()) mp.pause();
         abandonFocus();
+        stopSaveLoop();
+        savePlaylist();
         updateSessionState();
         notifyUpdate();
     }
 
-    void next() { playAt(index + 1); }
+    /** manual=true 来自用户操作, false 来自自动播完。 */
+    void next(boolean auto) {
+        int n;
+        synchronized (queue) { n = queue.size(); }
+        if (n == 0) return;
+        if (auto && "one".equals(repeat)) { seekTo(0); play(); return; }
+        int i;
+        if (shuffle) {
+            i = randomNext(n);
+        } else {
+            i = index + 1;
+            if (i >= n) {
+                if ("all".equals(repeat)) i = 0;
+                else { onQueueEnd(); return; }
+            }
+        }
+        playAt(i);
+    }
+
+    /** 随机模式: 优先抽未播过的; 一轮播完重新开始(避开当前曲)。调用方需持有 queue 锁语义。 */
+    int randomNext(int n) {
+        if (n == 1) return 0;
+        ArrayList<Integer> cands = new ArrayList<Integer>();
+        for (int i = 0; i < n; i++)
+            if (i != index && !played.contains(Integer.valueOf(i))) cands.add(Integer.valueOf(i));
+        if (cands.isEmpty())
+            for (int i = 0; i < n; i++)
+                if (i != index) cands.add(Integer.valueOf(i));
+        if (cands.isEmpty()) return index;
+        return cands.get(rand.nextInt(cands.size())).intValue();
+    }
 
     void prev() {
         if (prepared() && mp.getCurrentPosition() > 3000) { seekTo(0); return; }
-        playAt(index - 1);
+        synchronized (queue) {
+            if (history.size() > 1) {
+                history.remove(history.size() - 1);             // 弹出当前
+                Integer back = history.remove(history.size() - 1);
+                if (back != null && back.intValue() < queue.size()) { playAt(back.intValue()); return; }
+            }
+            if (index > 0) playAt(index - 1);
+            else if (queue.size() > 0) playAt("all".equals(repeat) ? queue.size() - 1 : 0);
+        }
     }
 
     void seekTo(int ms) {
@@ -223,23 +314,25 @@ public class PlayerService extends Service {
         int dur = mp.getDuration();
         if (dur > 0) ms = Math.max(0, Math.min(ms, dur));
         try { mp.seekTo(ms); } catch (Exception ignored) {}
+        savePlaylist();
         updateSessionState();
         notifyUpdate();
     }
 
-    void onTrackComplete() {
-        if (index + 1 < queue.size()) next();
-        else onQueueEnd();
-    }
+    void onTrackComplete() { next(true); }
 
-    /** 队列播完: 停在 0 位置, 保持服务存活(暂停态)。 */
+    /** 队列播完(repeat=off): 停在 0 位置, 服务保持存活。 */
     void onQueueEnd() {
+        stopSaveLoop();
         if (prepared()) { try { mp.seekTo(0); } catch (Exception ignored) {} }
+        savePlaylist();
         updateSessionState();
         notifyUpdate();
     }
 
     void stopPlayback() {
+        savePlaylist();   // 先落盘再清理
+        stopSaveLoop();
         abandonFocus();
         try { if (mp != null) { mp.stop(); mp.reset(); } } catch (Exception ignored) {}
         index = -1;
@@ -429,6 +522,148 @@ public class PlayerService extends Service {
         }
     }
 
+    // ------------------------------------------------------------------ playlist persistence
+
+    static byte[] readFile(File f) {
+        try {
+            FileInputStream fi = new FileInputStream(f);
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = fi.read(buf)) > 0) bo.write(buf, 0, n);
+            fi.close();
+            return bo.toByteArray();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static void writeTmpRename(StringBuilder sb) throws IOException {
+        File f = new File(PLIST);
+        File dir = f.getParentFile();
+        if (dir != null) dir.mkdirs();
+        File tmp = new File(PLIST + ".tmp");
+        FileOutputStream fo = new FileOutputStream(tmp);
+        fo.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        fo.close();
+        tmp.renameTo(f);
+    }
+
+    /**
+     * 从 playlist.json 恢复。
+     * @param preferFile 非 null 时优先定位到该文件(如 reload 时保持当前曲), preferPos 为其位置
+     */
+    @SuppressWarnings("unchecked")
+    void loadPlaylist(String preferFile, long preferPos) {
+        try {
+            File f = new File(PLIST);
+            if (!f.exists()) { updateSessionState(); return; }
+            byte[] all = readFile(f);
+            if (all == null) return;
+            Object o = new Json(new String(all, StandardCharsets.UTF_8)).parse();
+            if (!(o instanceof Map)) return;
+            Map<String, Object> m = (Map<String, Object>) o;
+            List<String> files = stringList(m.get("files"));
+            if (files.isEmpty()) return;
+            int idx = toInt(m.get("index"), 0);
+            long pos = (long) toDouble(m.get("pos"), 0);
+            if (preferFile != null && preferFile.length() > 0) {
+                int pi = files.indexOf(preferFile);
+                if (pi >= 0) { idx = pi; if (preferPos >= 0) pos = preferPos; }
+            }
+            idx = Math.max(0, Math.min(idx, files.size() - 1));
+            shuffle = Boolean.TRUE.equals(m.get("shuffle"));
+            Object rp = m.get("repeat");
+            repeat = rp == null ? "off" : String.valueOf(rp);
+            if (!"all".equals(repeat) && !"one".equals(repeat)) repeat = "off";
+            synchronized (queue) { queue.clear(); queue.addAll(files); }
+            persistent = true;
+            played.clear();
+            history.clear();
+            autoStart = false;
+            playAt(idx, false);
+            pendingSeek = Math.max(0, pos);   // onPrepared 到来前设好(同为主线程, 无竞态)
+            savePlaylist();
+        } catch (Exception ignored) {}
+    }
+
+    /** 全量落盘: files/index/pos/shuffle/repeat。仅 persistent 队列且有效 index(避免 stop 后 onDestroy 覆盖进度)。 */
+    void savePlaylist() {
+        if (!persistent || index < 0) return;
+        final List<String> files;
+        final int idx;
+        synchronized (queue) {
+            if (queue.isEmpty()) return;
+            files = new ArrayList<String>(queue);
+            idx = index;
+        }
+        long p;
+        if (prepared()) { try { p = mp.getCurrentPosition(); } catch (Exception e) { p = 0; } }
+        else p = Math.max(0, pendingSeek);
+        final long pos = p;
+        final boolean sh = shuffle;
+        final String rp = repeat;
+        saveExec.execute(new Runnable() { @Override public void run() {
+            try {
+                StringBuilder sb = new StringBuilder("{\"files\":[");
+                for (int i = 0; i < files.size(); i++) {
+                    if (i > 0) sb.append(',');
+                    sb.append(jsonStr(files.get(i)));
+                }
+                sb.append("],\"index\":").append(idx)
+                  .append(",\"pos\":").append(pos)
+                  .append(",\"shuffle\":").append(sh)
+                  .append(",\"repeat\":").append(jsonStr(rp))
+                  .append("}\n");
+                writeTmpRename(sb);
+            } catch (Exception ignored) {}
+        }});
+    }
+
+    /** 临时播放时仅把 shuffle/repeat 合并进现有文件, 不动 files/index/pos。 */
+    void savePrefs() {
+        final boolean sh = shuffle;
+        final String rp = repeat;
+        saveExec.execute(new Runnable() { @Override public void run() {
+            try {
+                File f = new File(PLIST);
+                if (!f.exists()) return;
+                byte[] all = readFile(f);
+                if (all == null) return;
+                Object o = new Json(new String(all, StandardCharsets.UTF_8)).parse();
+                if (!(o instanceof Map)) return;
+                Map<String, Object> m = (Map<String, Object>) o;
+                List<String> files = stringList(m.get("files"));
+                StringBuilder sb = new StringBuilder("{\"files\":[");
+                for (int i = 0; i < files.size(); i++) {
+                    if (i > 0) sb.append(',');
+                    sb.append(jsonStr(files.get(i)));
+                }
+                sb.append("],\"index\":").append(toInt(m.get("index"), 0))
+                  .append(",\"pos\":").append((long) toDouble(m.get("pos"), 0))
+                  .append(",\"shuffle\":").append(sh)
+                  .append(",\"repeat\":").append(jsonStr(rp))
+                  .append("}\n");
+                writeTmpRename(sb);
+            } catch (Exception ignored) {}
+        }});
+    }
+
+    // 播放中定期落盘(记录进度)
+    final Runnable saveTick = new Runnable() { @Override public void run() {
+        if (isPlaying()) {
+            savePlaylist();
+            main.postDelayed(this, 30000);
+        }
+    }};
+
+    void startSaveLoop() {
+        main.removeCallbacks(saveTick);
+        main.postDelayed(saveTick, 30000);
+    }
+
+    void stopSaveLoop() { main.removeCallbacks(saveTick); }
+
     // ------------------------------------------------------------------ HTTP control server
 
     void startServer() {
@@ -537,6 +772,8 @@ public class PlayerService extends Service {
                 + ",\"pos\":" + pos
                 + ",\"dur\":" + duration()
                 + ",\"vol\":" + vol
+                + ",\"shuffle\":" + shuffle
+                + ",\"repeat\":" + jsonStr(repeat)
                 + ",\"title\":" + jsonStr(title)
                 + ",\"artist\":" + jsonStr(artist)
                 + ",\"album\":" + jsonStr(album)
@@ -577,11 +814,17 @@ public class PlayerService extends Service {
                 int idx = toInt(cmd.get("index"), 0);
                 if (files.isEmpty()) return err("empty queue");
                 synchronized (queue) { queue.clear(); queue.addAll(files); }
+                persistent = !Boolean.TRUE.equals(cmd.get("transient"));
+                played.clear();
+                history.clear();
                 playAt(Math.max(0, Math.min(idx, files.size() - 1)));
             } else if ("play".equals(c)) {
                 Object f = cmd.get("file");
                 if (f == null || String.valueOf(f).isEmpty()) return err("no file");
                 synchronized (queue) { queue.clear(); queue.add(String.valueOf(f)); }
+                persistent = !Boolean.TRUE.equals(cmd.get("transient"));
+                played.clear();
+                history.clear();
                 playAt(0);
             } else if ("enqueue".equals(c)) {
                 List<String> files = stringList(cmd.get("files"));
@@ -590,7 +833,14 @@ public class PlayerService extends Service {
                     files.add(String.valueOf(f));
                 if (files.isEmpty()) return err("nothing to enqueue");
                 synchronized (queue) { queue.addAll(files); }
-                if (index < 0) playAt(0);
+                if (index < 0) { played.clear(); history.clear(); playAt(0); }
+            } else if ("reload".equals(c)) {
+                String prevFile = curFile;
+                long prevPos = 0;
+                boolean wasPlaying = isPlaying();
+                if (prepared()) { try { prevPos = mp.getCurrentPosition(); } catch (Exception ignored) {} }
+                loadPlaylist(prevFile, prevPos);
+                if (wasPlaying && prepared()) play();
             } else if ("toggle".equals(c)) {
                 if (isPlaying()) pause(); else play();
             } else if ("pause".equals(c)) {
@@ -598,11 +848,28 @@ public class PlayerService extends Service {
             } else if ("resume".equals(c)) {
                 play();
             } else if ("next".equals(c)) {
-                next();
+                next(false);
             } else if ("prev".equals(c)) {
                 prev();
             } else if ("stop".equals(c)) {
                 stopPlayback();
+            } else if ("shuffle".equals(c)) {
+                Object on = cmd.get("on");
+                shuffle = (on instanceof Boolean) ? ((Boolean) on).booleanValue() : !shuffle;
+                if (shuffle) {
+                    played.clear();
+                    history.clear();
+                    if (index >= 0) { played.add(Integer.valueOf(index)); history.add(Integer.valueOf(index)); }
+                }
+                if (persistent) savePlaylist(); else savePrefs();
+                return "{\"ok\":true,\"shuffle\":" + shuffle + "}";
+            } else if ("repeat".equals(c)) {
+                Object mode = cmd.get("mode");
+                String mm = mode == null ? "" : String.valueOf(mode);
+                if ("off".equals(mm) || "all".equals(mm) || "one".equals(mm)) repeat = mm;
+                else repeat = "off".equals(repeat) ? "all" : ("all".equals(repeat) ? "one" : "off");
+                if (persistent) savePlaylist(); else savePrefs();
+                return "{\"ok\":true,\"repeat\":" + jsonStr(repeat) + "}";
             } else if ("seek".equals(c)) {
                 if (!prepared()) return err("nothing playing");
                 int pos;
@@ -670,8 +937,7 @@ public class PlayerService extends Service {
 
         Object parse() {
             skip();
-            Object v = value();
-            return v;
+            return value();
         }
 
         void skip() { while (pos < s.length() && Character.isWhitespace(s.charAt(pos))) pos++; }
